@@ -151,6 +151,16 @@ class FrameTransformManager:
             world_h = np.dot(self.frame_transform, point_h)
             return world_h[:3]
 
+    def compute_tool_point_reference(self, psm_state_msg, fraction):
+        """Position (reference frame) of a point a given fraction of the way
+        from the PSM toolyawlink origin (0.0) to the tool tip (1.0)."""
+        p = psm_state_msg.pose.position
+        q = psm_state_msg.pose.orientation
+        tool_transform = tft.quaternion_matrix(_xyzw_to_wxyz([q.x, q.y, q.z, q.w]))
+        tool_transform[:3, 3] = [p.x, p.y, p.z]
+        point_world = tool_transform @ np.append(self.tool_offset_local * fraction, 1.0)
+        return self.world_to_reference(point_world[:3])
+
     def compute_tool_tip_positions(self, psm_state_msg):
         """
         Compute tool tip position in both world and reference frames from PSM state

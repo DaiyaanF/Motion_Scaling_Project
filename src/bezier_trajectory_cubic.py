@@ -395,3 +395,331 @@ class PathCoverageTracker:
     def reset(self):
         """Reset for new iteration"""
         self.bins_visited = np.zeros(self.num_bins, dtype=bool)
+
+
+def projected_clearance_px(points, camera_z=-0.05, fov_y=np.radians(55), image_height=480,
+                           neighbor_arc=0.03, closed=True):
+    """Smallest on-screen distance (pixels) between two parts of a path that are
+    not neighbors along it. A crossing, or one part sitting behind another,
+    shows up as a clearance near 0.
+
+    points: (N, 3) in CameraFrame; the camera sits at z=camera_z looking toward -z.
+    neighbor_arc: pairs closer than this along the path (m) are skipped, since
+    adjacent samples are trivially close on screen.
+    """
+    points = np.asarray(points)
+    f_px = (image_height / 2) / np.tan(fov_y / 2)
+    depth = camera_z - points[:, 2]
+    uv = f_px * points[:, :2] / depth[:, None]
+
+    step = np.linalg.norm(np.diff(points, axis=0), axis=1)
+    s = np.concatenate([[0.0], np.cumsum(step)])
+    ds = np.abs(s[:, None] - s[None, :])
+    if closed:
+        total = s[-1] + np.linalg.norm(points[0] - points[-1])
+        ds = np.minimum(ds, total - ds)
+
+    d_uv = np.linalg.norm(uv[:, None, :] - uv[None, :, :], axis=2)
+    d_uv[ds < neighbor_arc] = np.inf
+    return float(d_uv.min())
+
+
+def generate_screen_loop(bounding_box, num_segments, fill=0.9, rho_min=0.55,
+                         harmonics=(2, 3, 4), camera_z=-0.05, rng=None):
+    """One closed loop around the bounding box's center, built from
+    num_segments cubic Bezier segments.
+
+    The loop is a polar curve r(theta) in x/y with theta increasing
+    monotonically, so seen from a camera on the box's center axis every point
+    of the path sits at a different angle on screen: the path never crosses
+    itself or passes behind itself, while depth (z) still varies along it.
+    The shape comes from random low-order harmonics of r(theta), so each call
+    gives a different loop.
+
+    Returns a list of CubicBezierSegment; the last segment ends exactly at the
+    first segment's start.
+    """
+    rng = rng or np.random
+    bb = bounding_box
+    c = np.array([(bb['x_min'] + bb['x_max']) / 2,
+                  (bb['y_min'] + bb['y_max']) / 2,
+                  (bb['z_min'] + bb['z_max']) / 2])
+    rx = fill * (bb['x_max'] - bb['x_min']) / 2
+    ry = fill * (bb['y_max'] - bb['y_min']) / 2
+    hz = fill * (bb['z_max'] - bb['z_min']) / 2 * rng.uniform(0.3, 1.0)
+
+    k = np.array(harmonics)
+    amps = rng.uniform(0.2, 1.0, len(k))
+    phases = rng.uniform(0, 2 * np.pi, len(k))
+    z_phase = rng.uniform(0, 2 * np.pi)
+    # Map 1 + sum(a cos) from [1 - A, 1 + A] onto [rho_min, 1] so the loop
+    # stays inside the box and never pinches in toward the center.
+    A = amps.sum()
+    gain = (1 - rho_min) / (2 * A)
+
+    def rho(t):
+        return rho_min + gain * (A + np.sum(amps * np.cos(k * t + phases)))
+
+    def drho(t):
+        return gain * np.sum(-amps * k * np.sin(k * t + phases))
+
+    def C(t):
+        r = rho(t)
+        return c + np.array([rx * r * np.cos(t), ry * r * np.sin(t), hz * np.sin(t + z_phase)])
+
+    def dC(t):
+        r, dr = rho(t), drho(t)
+        return np.array([rx * (dr * np.cos(t) - r * np.sin(t)),
+                         ry * (dr * np.sin(t) + r * np.cos(t)),
+                         hz * np.cos(t + z_phase)])
+
+    theta0 = rng.uniform(0, 2 * np.pi)
+    direction = rng.choice([-1.0, 1.0])
+    dt = direction * 2 * np.pi / num_segments
+    thetas = theta0 + dt * np.arange(num_segments + 1)
+
+    # Hermite -> Bezier: control points from the curve's tangent at each end
+    segments = []
+    for i in range(num_segments):
+        t0, t1 = thetas[i], thetas[i + 1]
+        P0, P3 = C(t0), C(t1)
+        if i == num_segments - 1:
+            P3 = segments[0].P0.copy()
+        P1 = P0 + dC(t0) * dt / 3
+        P2 = P3 - dC(t1) * dt / 3
+        segments.append(CubicBezierSegment(P0, P1, P2, P3))
+    return segments
+
+
+def _catmull_rom_segments(waypoints, closed):
+    """Cubic Bezier segments through waypoints with Catmull-Rom tangents."""
+    W = waypoints
+    n = len(W)
+    segments = []
+    for i in range(n if closed else n - 1):
+        p0, p3 = W[i], W[(i + 1) % n]
+        prev = W[(i - 1) % n] if (closed or i > 0) else 2 * W[0] - W[1]
+        nxt = W[(i + 2) % n] if (closed or i + 2 < n) else 2 * W[-1] - W[-2]
+        t0 = (p3 - prev) / 2
+        t1 = (nxt - p0) / 2
+        segments.append(CubicBezierSegment(p0, p0 + t0 / 3, p3 - t1 / 3, p3))
+    return segments
+
+
+def fill_bounding_box(segments, bounding_box, max_aspect_stretch=1.5):
+    """Scale and center a path in x/y so it reaches the box's edges.
+
+    x and y are scaled separately so the path spans the box end to end in both
+    directions, except that one axis is never stretched more than
+    max_aspect_stretch times the other (keeps shapes from looking squashed).
+    Bezier curves are affine-invariant, so transforming the control points
+    transforms the curve exactly. Returns new segments.
+    """
+    bb = bounding_box
+    pts = np.vstack([np.asarray(s.sample_points(60)) for s in segments])
+    lo, hi = pts.min(axis=0), pts.max(axis=0)
+    center = (lo + hi) / 2
+    box_center = np.array([(bb['x_min'] + bb['x_max']) / 2, (bb['y_min'] + bb['y_max']) / 2])
+    box_half = np.array([(bb['x_max'] - bb['x_min']) / 2, (bb['y_max'] - bb['y_min']) / 2])
+    k = box_half / np.maximum((hi - lo)[:2] / 2, 1e-9)
+    k = np.minimum(k, k.min() * max_aspect_stretch)
+
+    def tf(P):
+        P = np.array(P, dtype=float)
+        P[:2] = box_center + (P[:2] - center[:2]) * k
+        return P
+
+    return [CubicBezierSegment(tf(s.P0), tf(s.P1), tf(s.P2), tf(s.P3)) for s in segments]
+
+
+def generate_screen_walk(bounding_box, num_segments, seg_length, min_clearance_px=40,
+                         closed=True, max_attempts=200, camera_z=-0.05,
+                         fov_y=np.radians(55), image_height=480, rng=None):
+    """Free-form random walk through the bounding box that never crosses or
+    passes behind itself on screen.
+
+    Waypoints are placed one at a time, each about seg_length from the last in
+    a random direction (turns up to +/-90 deg, with some depth change), and a
+    waypoint is only accepted if its chord keeps clear of earlier chords on
+    screen. A smooth Catmull-Rom spline through the waypoints is then checked
+    with projected_clearance_px. With closed=True the last segment returns to
+    the first waypoint. A box with zero depth (z_min == z_max) gives a flat
+    path at that depth, facing the camera.
+
+    Returns a list of num_segments CubicBezierSegment, or None if no walk met
+    min_clearance_px within max_attempts (try a shorter seg_length).
+    """
+    rng = rng or np.random.default_rng()
+    bb = bounding_box
+    lo = np.array([bb['x_min'], bb['y_min'], bb['z_min']])
+    hi = np.array([bb['x_max'], bb['y_max'], bb['z_max']])
+    # Keep waypoints off the walls so the spline's overshoot stays inside
+    margin = 0.1 * (hi - lo)
+    w_lo, w_hi = lo + margin, hi - margin
+    depth_change = 0.3 if hi[2] - lo[2] > 1e-6 else 0.0
+    tol = 1e-9
+    f_px = (image_height / 2) / np.tan(fov_y / 2)
+
+    def proj(p):
+        p = np.atleast_2d(p)
+        return f_px * p[:, :2] / (camera_z - p[:, 2])[:, None]
+
+    def chord(a, b, t0=0.0):
+        return proj(a + np.linspace(t0, 1, 8)[:, None] * (b - a))
+
+    num_waypoints = num_segments if closed else num_segments + 1
+    for _ in range(max_attempts):
+        W = [w_lo + rng.uniform(0, 1, 3) * (w_hi - w_lo)]
+        heading = rng.uniform(0, 2 * np.pi)
+        while len(W) < num_waypoints:
+            for _ in range(30):
+                a = heading + rng.uniform(-np.pi / 2, np.pi / 2)
+                d = np.array([np.cos(a), np.sin(a), rng.uniform(-depth_change, depth_change)])
+                w = W[-1] + d / np.linalg.norm(d) * seg_length * rng.uniform(0.8, 1.2)
+                if np.any(w < w_lo - tol) or np.any(w > w_hi + tol):
+                    continue
+                if len(W) > 2:
+                    # Compare against all chords except the one we extend from;
+                    # 1.3x leaves room for the spline bulging past its chords
+                    new = chord(W[-1], w, 0.3)
+                    old = np.vstack([chord(W[k], W[k + 1]) for k in range(len(W) - 2)])
+                    if np.min(np.linalg.norm(new[:, None] - old[None], axis=2)) < 1.3 * min_clearance_px:
+                        continue
+                W.append(w)
+                heading = a
+                break
+            else:
+                break  # boxed in; start over
+        if len(W) < num_waypoints:
+            continue
+
+        segments = _catmull_rom_segments(np.array(W), closed)
+        pts = np.vstack([s.sample_points(40)[:-1] for s in segments])
+        if np.any(pts < lo - tol) or np.any(pts > hi + tol):
+            continue
+        if projected_clearance_px(pts, camera_z, fov_y, image_height, closed=closed) >= min_clearance_px:
+            return segments
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Surgical training patterns
+# ---------------------------------------------------------------------------
+# Each pattern is a list of smooth pieces (f(u), f'(u) for u in [0, 1], in 2D
+# normalized units). Corners only occur between pieces, and segment
+# boundaries are placed on them so corners stay sharp.
+
+SURGICAL_PATTERNS = ('circle_cut', 'ellipse_excision', 'lazy_s', 'z_plasty',
+                     'running_suture', 'u_flap')
+
+
+def _line_piece(a, b):
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    return (lambda u: a + (b - a) * u), (lambda u: b - a)
+
+
+def _arc_piece(center, r, a0, a1):
+    c = np.asarray(center, float)
+    return ((lambda u: c + r * np.array([np.cos(a0 + (a1 - a0) * u), np.sin(a0 + (a1 - a0) * u)])),
+            (lambda u: r * (a1 - a0) * np.array([-np.sin(a0 + (a1 - a0) * u), np.cos(a0 + (a1 - a0) * u)])))
+
+
+def _pattern_pieces(name, rng):
+    """(pieces, closed) for a pattern, with randomized proportions."""
+    if name == 'circle_cut':
+        # FLS pattern cutting: cut out a marked circle
+        a0 = rng.uniform(0, 2 * np.pi)
+        return [_arc_piece((0, 0), 1.0, a0, a0 + 2 * np.pi)], True
+
+    if name == 'ellipse_excision':
+        # Elliptical (lens-shaped) skin excision, ~3:1 length to width, two
+        # arcs meeting at sharp tips; starts at one tip
+        L, h = 1.0, rng.uniform(0.28, 0.4)
+        R = (L * L + h * h) / (2 * h)
+        phi = np.arctan2(L, R - h)
+        top = _arc_piece((0, h - R), R, np.pi / 2 - phi, np.pi / 2 + phi)
+        bottom = _arc_piece((0, R - h), R, -np.pi / 2 - phi, -np.pi / 2 + phi)
+        return [top, bottom], True
+
+    if name == 'lazy_s':
+        # Lazy-S incision: one smooth S along the incision axis
+        A = rng.uniform(0.25, 0.4)
+        return [((lambda u: np.array([2 * u - 1, A * np.sin(2 * np.pi * u)])),
+                 (lambda u: np.array([2.0, 2 * np.pi * A * np.cos(2 * np.pi * u)])))], False
+
+    if name == 'z_plasty':
+        # Z-plasty: central limb with two equal limbs at 50-70 deg, on
+        # opposite sides and parallel to each other
+        ang = np.radians(rng.uniform(50, 70))
+        p1, p2 = np.array([-0.5, 0.0]), np.array([0.5, 0.0])
+        limb = np.array([np.cos(ang), np.sin(ang)])
+        return [_line_piece(p1 + limb, p1), _line_piece(p1, p2), _line_piece(p2, p2 - limb)], False
+
+    if name == 'running_suture':
+        # Running suture: needle path weaving back and forth across a wound line
+        n = rng.integers(3, 5)
+        A = rng.uniform(0.18, 0.28)
+        return [((lambda u: np.array([2 * u - 1, A * np.sin(2 * np.pi * n * u)])),
+                 (lambda u: np.array([2.0, 2 * np.pi * n * A * np.cos(2 * np.pi * n * u)])))], False
+
+    if name == 'u_flap':
+        # U-shaped (trapdoor) flap: down one side, round the base, back up
+        w, depth = 0.5, rng.uniform(0.9, 1.4)
+        return [_line_piece((-w, depth), (-w, 0)),
+                _arc_piece((0, 0), w, np.pi, 2 * np.pi),
+                _line_piece((w, 0), (w, depth))], False
+
+    raise ValueError(f"Unknown pattern '{name}', expected one of {SURGICAL_PATTERNS}")
+
+
+def generate_surgical_pattern(bounding_box, num_segments, pattern=None, rng=None):
+    """Path shaped like a surgical training exercise, in the bounding box's
+    x/y plane at its center depth, uniformly scaled to fill the box.
+
+    pattern: one of SURGICAL_PATTERNS, or None to pick one at random. The
+    shape's proportions, rotation and direction are randomized each call.
+
+    Returns (segments, pattern_name, closed). At least one segment is used per
+    piece of the pattern, so num_segments may be raised for patterns with
+    corners (e.g. z_plasty needs 3).
+    """
+    rng = rng or np.random.default_rng()
+    name = pattern or SURGICAL_PATTERNS[rng.integers(len(SURGICAL_PATTERNS))]
+    pieces, closed = _pattern_pieces(name, rng)
+
+    # Split segments across pieces in proportion to their length
+    lengths = []
+    for f, _ in pieces:
+        p = np.array([f(u) for u in np.linspace(0, 1, 200)])
+        lengths.append(np.linalg.norm(np.diff(p, axis=0), axis=1).sum())
+    lengths = np.array(lengths)
+    n_total = max(num_segments, len(pieces))
+    counts = np.maximum(1, np.floor(lengths / lengths.sum() * n_total)).astype(int)
+    while counts.sum() < n_total:
+        counts[np.argmax(lengths / counts)] += 1
+    while counts.sum() > n_total:
+        counts[np.argmax(np.where(counts > 1, counts, 0))] -= 1
+
+    rot = rng.uniform(0, 2 * np.pi)
+    R = np.array([[np.cos(rot), -np.sin(rot)], [np.sin(rot), np.cos(rot)]])
+    z = (bounding_box['z_min'] + bounding_box['z_max']) / 2
+
+    def to3(p):
+        q = R @ p
+        return np.array([q[0], q[1], z])
+
+    segments = []
+    for (f, df), k in zip(pieces, counts):
+        us = np.linspace(0, 1, k + 1)
+        for u0, u1 in zip(us[:-1], us[1:]):
+            du = u1 - u0
+            P0, P3 = f(u0), f(u1)
+            P1, P2 = P0 + df(u0) * du / 3, P3 - df(u1) * du / 3
+            segments.append(CubicBezierSegment(to3(P0), to3(P1), to3(P2), to3(P3)))
+    if closed:
+        segments[-1].P3 = segments[0].P0.copy()
+
+    if rng.random() < 0.5:
+        segments = [CubicBezierSegment(s.P3, s.P2, s.P1, s.P0) for s in reversed(segments)]
+
+    return fill_bounding_box(segments, bounding_box, max_aspect_stretch=1.0), name, closed
