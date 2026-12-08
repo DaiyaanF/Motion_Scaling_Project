@@ -39,25 +39,27 @@ import numpy as np
 import sys
 import os
 import threading
+import subprocess
 from datetime import datetime
 from collections import deque
 
 import rclpy
 from rclpy.node import Node
+from rclpy.executors import ExternalShutdownException
 from rclpy.qos import QoSProfile, DurabilityPolicy
 from rclpy.serialization import serialize_message
 import rosbag2_py
 
 from std_msgs.msg import String, Float32
-from sensor_msgs.msg import PointCloud, CompressedImage
-from geometry_msgs.msg import Point32, PoseStamped
+from sensor_msgs.msg import PointCloud, CompressedImage, Joy
+from geometry_msgs.msg import Point32, PoseStamped, TwistStamped
 from ambf_msgs.msg import RigidBodyState
 
 from frame_transform_manager import get_frame_manager
 from bezier_trajectory_cubic import (CubicBezierTrajectoryGenerator, generate_screen_loop,
                                      generate_screen_walk, projected_clearance_px,
                                      fill_bounding_box, generate_surgical_pattern,
-                                     SURGICAL_PATTERNS)
+                                     SURGICAL_PATTERNS, generate_rolling_chain)
 
 # Default trajectory workspace, sized to guarantee the whole box stays inside
 # cameraL/cameraR's fixed frustum (ADF/world/world_stereo.yaml: 55 deg vertical
@@ -118,6 +120,11 @@ LOOP_MAX_ATTEMPTS = 50
 # Walk layout segment length. ~0.035m generates reliably in the default box
 # (8 segments, ~0.28m total); at 0.045m+ most walks can't keep the clearance.
 WALK_DEFAULT_SEG_LENGTH = 0.035
+# A segment boundary counts as a corner when the path direction turns by more
+# than this there (recorded as corner_indices for vertex/deceleration analysis)
+CORNER_ANGLE_DEG = 20.0
+# Chain layout segment length: two joined segments span most of the view
+CHAIN_DEFAULT_SEG_LENGTH = 0.08
 
 # Detection zone: a sphere at the jaw tip (fraction 1.0 of the way from the
 # toolyawlink origin to the tip, ~9.9mm apart). The tool counts as touching the
@@ -125,7 +132,7 @@ WALK_DEFAULT_SEG_LENGTH = 0.035
 # when the tips touch the red dot, so the dot only rides along while the tips
 # are on the curve. A mid-jaw 12mm zone was tried and felt far too loose.
 DETECTION_CENTER_FRACTION = 1.0
-DEFAULT_DETECTION_RADIUS = 0.004
+DEFAULT_DETECTION_RADIUS = 0.0045
 # Live feedback (red dot + detection ring) is published straight from the PSM
 # state callback, capped at this rate.
 FEEDBACK_MAX_HZ = 100.0
@@ -141,6 +148,12 @@ DEFAULT_START_POSITION = [0.0, 0.0, -0.19]  # box center
 # empty cloud because AMBF expects a fixed point count (see _publish_window).
 HIDDEN_POSITION = [0.0, 0.0, 1.0]
 
+# On-screen scale readout (--show-scale): plain text over the Goovis image,
+# drawn by scale_overlay.py (not part of the simulator scene). The top
+# SCALE_BAND of the path box is kept free so the path never runs under it.
+SCALE_BAND = 0.016           # m trimmed off the top of the path box
+SCALE_DECIMALS = 1
+
 
 def _quadratic_ease(t):
     """Ease-in-out quadratic, t in [0, 1]. Zero slope at both endpoints so
@@ -155,7 +168,7 @@ class MotionScalingController:
 
     Supports four modes:
     - fixed: Cycles through predetermined scaling ratios across iterations
-    - step: One ratio per trajectory segment (quarter), changing abruptly at
+    - step: One ratio per trajectory segment, changing abruptly at
       each segment boundary -- e.g. ratios [0.5, 1.0] gives a hard jump from
       0.5x to 1.0x the instant the operator crosses into the next segment.
     - quadratic: Same per-segment target ratios as 'step', but the value
@@ -186,6 +199,9 @@ class MotionScalingController:
         self.last_error = None
         self.logger = logger
         self._last_seg_idx = None
+        # Path length in segments, set by the experiment (quadratic: the last
+        # segment holds its value)
+        self.num_segments = None
         # Set via set_curvature_range() once the trajectory (and its
         # curvature distribution) has been generated.
         self.kappa_min = None
@@ -235,6 +251,10 @@ class MotionScalingController:
         n = len(self.fixed_ratios)
         start_val = self.fixed_ratios[seg_idx % n]
         end_val = self.fixed_ratios[(seg_idx + 1) % n]
+        # The last segment of the path has no next segment to ramp toward:
+        # hold its value instead of wrapping back to the first ratio.
+        if self.num_segments is not None and seg_idx >= self.num_segments - 1:
+            end_val = start_val
 
         if self.mode == 'step':
             new_scale = start_val
@@ -290,8 +310,9 @@ class SlidingWindowExperiment(Node):
     Trajectory tracking experiment with sliding window visualization.
 
     The trajectory is pre-sampled into a continuous array of points. Visualization
-    reveals the path in quarter-steps: Q1+Q2 are shown at the start, Q2+Q3 once
-    Q1 is complete, then Q3+Q4 once Q2 is complete (see _get_display_window).
+    shows two joined segments at a time: S1+S2 at the start, S2+S3 once S1 is
+    complete, and so on (see _get_display_window). A completed segment is removed
+    and can no longer be touched, so its space can be reused by later segments.
     Progress updates are rate-limited to prevent visual jumps.
 
     The point cloud maintains a fixed size to ensure consistent AMBF rendering.
@@ -300,12 +321,13 @@ class SlidingWindowExperiment(Node):
     def __init__(self, participant_id, num_segments=10, scaling_mode='fixed',
                  fixed_ratios=None, initial_scale=1.0, adaptation_rate=0.1,
                  bounding_box=None, start_position=None,
-                 max_forward_speed=25, max_backward_speed=3,
+                 max_forward_speed=25,
                  points_per_segment=200, detection_radius=DEFAULT_DETECTION_RADIUS,
                  show_detection=False,
                  search_ahead=120, search_behind=20,
-                 arc_length=None, trail_size=2.0, layout='surgical', pattern=None,
-                 incision=True):
+                 arc_length=None, trail_size=2.0, layout='chain', pattern=None,
+                 incision=True, mtm='MTMR', trial_label=None, seed=None,
+                 show_scale=False):
 
         super().__init__('sliding_window_experiment')
 
@@ -316,38 +338,60 @@ class SlidingWindowExperiment(Node):
         # inside DEFAULT_BOUNDING_BOX and the generator falls back to clamped
         # straight lines -- lengthen the trajectory with more segments instead.
         if arc_length is None:
-            arc_length = WALK_DEFAULT_SEG_LENGTH if layout == 'walk' else RANDOM_DEFAULT_ARC_LENGTH
+            arc_length = {'walk': WALK_DEFAULT_SEG_LENGTH,
+                          'chain': CHAIN_DEFAULT_SEG_LENGTH}.get(layout, RANDOM_DEFAULT_ARC_LENGTH)
         self.arc_length = arc_length
         # AMBF point size for the trajectory trail (was 5.0, too thick to see
         # the curve's shape). Start dot (10.0) and target marker (8.0) stay
         # larger so they stand out against the thinner trail.
         self.trail_size = trail_size
+        # 'chain': long path for the rolling display; only segments on screen
+        # together must keep clear of each other, older ones may be overlapped.
+        # 'surgical': one training-exercise shape, see --pattern.
         # 'walk': free-form random walk that never crosses or hides behind
         # itself on screen. 'loop': one such loop around the view center.
         # Both place the start dot on the path. 'random': the original random
         # walk of arc_length segments from start_position, which can cross itself.
         self.layout = layout
+        # Free-text condition name saved in metadata (e.g. practice/fixed/step/quadratic)
+        self.trial_label = trial_label
+        # Same seed + same settings = same path, e.g. to compare conditions on one path
+        self.seed = seed
+        self.rng = np.random.default_rng(seed)
+        if seed is not None:
+            np.random.seed(seed)  # the 'random' layout's generator uses np.random
+        # Leader arm whose hand pose/velocity is recorded (MTMR drives PSM2)
+        self.mtm = mtm
         # 'surgical' layout: one of SURGICAL_PATTERNS, or None for a random one
         self.pattern = pattern
         self.path_closed = True
         # Color the traced part of the path as an opened incision
         self.incision = incision
-        self.cut_idx = 0
+        # Furthest trajectory point the tool has touched this iteration: where
+        # the red dot sits. Only moves forward, see _publish_live_feedback.
+        self.touched_idx = 0
         self.screen_clearance_px = None
         self.boundary_size = 0.15
         self.bounding_box = bounding_box or (RANDOM_LAYOUT_BOX if layout == 'random' else DEFAULT_BOUNDING_BOX)
+        # Scale readout: keep the top band of the box free and centre the text in it
+        self.show_scale = show_scale
+        self._scale_text = None
+        self._overlay = None
+        if show_scale:
+            box = dict(self.bounding_box)
+            box['y_max'] -= SCALE_BAND
+            self.bounding_box = box
+            self._start_overlay()
         self.start_position = np.array(start_position or DEFAULT_START_POSITION)
         self.video_rate = 10.0
 
         # Progress parameters
         self.max_forward_speed = max_forward_speed
-        self.max_backward_speed = max_backward_speed
         self.points_per_segment = points_per_segment
         self.detection_radius = detection_radius
         self.show_detection = show_detection
-        # quarter_size/fixed_cloud_size depend on total_points, set after
+        # fixed_cloud_size depends on the generated segments, set after
         # _generate_trajectory() runs below
-        self.quarter_size = 0
         self.fixed_cloud_size = 0
 
         # Search constraints prevent jumping to distant trajectory points
@@ -357,6 +401,7 @@ class SlidingWindowExperiment(Node):
         # Controllers
         self.scaling = MotionScalingController(
             scaling_mode, fixed_ratios, initial_scale, adaptation_rate, logger=self.get_logger())
+        self.scaling.num_segments = num_segments
         self.total_iterations = len(fixed_ratios) if scaling_mode == 'fixed' else 1
 
         # Thread synchronization
@@ -404,9 +449,19 @@ class SlidingWindowExperiment(Node):
         self.detect_dist = float('inf')
         self.last_feedback_time = 0.0
 
-        # MTM state
+        # MTM (hand) state, from /<mtm>/measured_cp and /<mtm>/measured_cv. Both are
+        # in the dVRK's HRSV (stereo viewer) frame: measured_cv is labelled
+        # <mtm>_base but its linear part matches the derivative of measured_cp.
         self.mtm_position = None
         self.mtm_orientation = None
+        self.mtm_velocity = None
+        self.mtm_angular_velocity = None
+        self.mtm_speed = None
+        self.mtm_cp_count = 0
+        self.mtm_cv_count = 0
+        self.clutch_pressed = False
+        self.clutch_count = 0
+        self.corner_indices = []
 
         # Experiment state
         self.progress_idx = 0
@@ -431,13 +486,11 @@ class SlidingWindowExperiment(Node):
         self._setup_bag()
         self._setup_ros()
         self._generate_trajectory()
-        # Quarter-stepped display window: reveals two adjacent quarters of the
-        # full trajectory at a time (Q1+Q2 -> Q2+Q3 -> Q3+Q4). fixed_cloud_size
-        # is sized to the largest of those windows (Q3+Q4, which absorbs the
-        # remainder from total_points % 4) so every published cloud pads up to
-        # the same point count for stable AMBF rendering.
-        self.quarter_size = max(1, self.total_points // 4)
-        self.fixed_cloud_size = self.total_points - 2 * self.quarter_size
+        self.scaling.num_segments = self.num_segments  # a pattern may change the count
+        # Every published cloud pads up to the same point count for stable AMBF
+        # rendering, sized to the largest two-segment window.
+        self.fixed_cloud_size = max(
+            self._get_display_window(b)[1] - b for b in self.segment_boundaries)
         self._record_metadata()
         self._publish_start_dot()
 
@@ -449,7 +502,15 @@ class SlidingWindowExperiment(Node):
         self._log_config()
 
     def _spin_forever(self):
-        rclpy.spin(self)
+        try:
+            rclpy.spin(self)
+        except ExternalShutdownException:
+            pass  # Ctrl+C: rclpy shut the context down; main() closes the bag
+        except Exception:
+            # Depending on timing, a Ctrl+C shutdown can also surface as an
+            # RCLError from the wait set; only re-raise real errors
+            if rclpy.ok():
+                raise
 
     def _now_sec(self):
         return self.get_clock().now().nanoseconds / 1e9
@@ -519,15 +580,16 @@ class SlidingWindowExperiment(Node):
         self._setup_mtm()
 
     def _setup_mtm(self):
-        """Subscribe to MTM if available."""
-        topics = ['/dvrk/MTMR/position_cartesian_current', '/dvrk/MTML/position_cartesian_current']
-        available = [t[0] for t in self.get_topic_names_and_types()]
-        for topic in topics:
-            if topic in available:
-                self.create_subscription(PoseStamped, topic, self._mtm_cb, 1)
-                self.get_logger().info(f"MTM: {topic}")
-                return
-        self.get_logger().info("MTM not found")
+        """Subscribe to the leader arm's pose and velocity, and the clutch pedal.
+
+        The ROS2 dVRK publishes /<mtm>/measured_cp (PoseStamped) and
+        /<mtm>/measured_cv (TwistStamped). Subscribing doesn't need the topics
+        to exist yet, so the dVRK can be started after the collector.
+        """
+        self.create_subscription(PoseStamped, f'/{self.mtm}/measured_cp', self._mtm_cp_cb, 1)
+        self.create_subscription(TwistStamped, f'/{self.mtm}/measured_cv', self._mtm_cv_cb, 1)
+        self.create_subscription(Joy, '/console1/clutch', self._clutch_cb, 10)
+        self.get_logger().info(f"MTM: /{self.mtm}/measured_cp, /{self.mtm}/measured_cv; clutch: /console1/clutch")
 
     def _generate_random_segments(self):
         """Original layout: random walk of arc_length segments from
@@ -548,7 +610,7 @@ class SlidingWindowExperiment(Node):
         until the loop keeps SCREEN_MIN_CLEARANCE_PX between its parts."""
         best, best_clearance = None, -1.0
         for _ in range(LOOP_MAX_ATTEMPTS):
-            segments = generate_screen_loop(self.bounding_box, self.num_segments)
+            segments = generate_screen_loop(self.bounding_box, self.num_segments, rng=self.rng)
             pts = np.vstack([seg.sample_points(40)[:-1] for seg in segments])
             clearance = projected_clearance_px(pts)
             if clearance > best_clearance:
@@ -569,7 +631,7 @@ class SlidingWindowExperiment(Node):
         seg_length = self.arc_length
         for _ in range(4):
             segments = generate_screen_walk(
-                self.bounding_box, self.num_segments, seg_length, SCREEN_MIN_CLEARANCE_PX)
+                self.bounding_box, self.num_segments, seg_length, SCREEN_MIN_CLEARANCE_PX, rng=self.rng)
             if segments is not None:
                 if seg_length != self.arc_length:
                     self.get_logger().warn(
@@ -579,6 +641,26 @@ class SlidingWindowExperiment(Node):
         self.get_logger().warn("Could not fit a non-overlapping walk in the box; using loop layout")
         return self._generate_loop_segments()
 
+    def _generate_chain_segments(self):
+        """Chain layout: long open path where each pair of joined segments
+        keeps clear of itself but may overlap older, already removed segments.
+        Shortens the segment length if the box is too tight."""
+        seg_length = self.arc_length
+        for _ in range(5):
+            segments = generate_rolling_chain(
+                self.bounding_box, self.num_segments, seg_length, SCREEN_MIN_CLEARANCE_PX, rng=self.rng)
+            if segments is not None:
+                if seg_length != self.arc_length:
+                    self.get_logger().warn(f"Chain segments shortened to {seg_length*1000:.0f}mm to keep clearance")
+                self.path_closed = False
+                self.screen_clearance_px = min(
+                    projected_clearance_px(
+                        np.vstack([a.sample_points(40)[:-1], b.sample_points(40)]), closed=False)
+                    for a, b in zip(segments[:-1], segments[1:])) if len(segments) > 1 else None
+                return segments
+            seg_length *= 0.85
+        raise RuntimeError("Could not build a chain in the bounding box; use a shorter --arc-length or a larger box")
+
     def _generate_surgical_segments(self):
         """Surgical layout: a path shaped like a training exercise (circle
         cutting, elliptical excision, Z-plasty, ...), filling the view.
@@ -586,7 +668,7 @@ class SlidingWindowExperiment(Node):
         dot between iterations."""
         for _ in range(20):
             segments, name, closed = generate_surgical_pattern(
-                self.bounding_box, self.num_segments, self.pattern)
+                self.bounding_box, self.num_segments, self.pattern, rng=self.rng)
             pts = np.vstack([seg.sample_points(40)[:-1] for seg in segments] + [segments[-1].P3[None]])
             clearance = projected_clearance_px(pts, closed=closed)
             if clearance >= SCREEN_MIN_CLEARANCE_PX:
@@ -604,7 +686,10 @@ class SlidingWindowExperiment(Node):
         """Generate Bezier trajectory and sample into continuous point array."""
         self.get_logger().info(f"Generating trajectory ({self.layout} layout)...")
 
-        if self.layout == 'surgical':
+        if self.layout == 'chain':
+            segments = self._generate_chain_segments()
+            self.start_position = segments[0].P0.copy()
+        elif self.layout == 'surgical':
             segments = self._generate_surgical_segments()
             self.start_position = segments[0].P0.copy()
         elif self.layout in ('walk', 'loop'):
@@ -659,13 +744,30 @@ class SlidingWindowExperiment(Node):
             self.scaling.set_curvature_range(
                 float(np.min(self.trajectory_curvatures)), float(np.max(self.trajectory_curvatures)))
 
-        self.get_logger().info(f"Generated trajectory: {self.num_segments} segments, {self.total_points} points")
+        # Corners: segment boundaries where the direction jumps (sharp turns)
+        self.corner_indices = []
+        for k in range(1, len(self.all_segments)):
+            a, b = self.all_segments[k - 1], self.all_segments[k]
+            t_in, t_out = a.P3 - a.P2, b.P1 - b.P0
+            if np.linalg.norm(t_in) > 0 and np.linalg.norm(t_out) > 0:
+                cos = np.dot(t_in, t_out) / (np.linalg.norm(t_in) * np.linalg.norm(t_out))
+                if np.degrees(np.arccos(np.clip(cos, -1, 1))) > CORNER_ANGLE_DEG:
+                    self.corner_indices.append(int(self.segment_boundaries[k]))
+
+        self.get_logger().info(f"Generated trajectory: {self.num_segments} segments, {self.total_points} points, "
+                               f"{len(self.corner_indices)} corners")
 
     def _record_metadata(self):
         """Record session metadata to bag."""
         self._record_to_bag('session_start', {
             'event': 'session_start',
             'participant_id': self.participant_id,
+            'trial_label': self.trial_label,
+            'seed': self.seed,
+            'mtm': self.mtm,
+            'mtm_frame': 'HRSV',
+            'corner_indices': self.corner_indices,
+            'corner_angle_deg': CORNER_ANGLE_DEG,
             'num_segments': self.num_segments,
             'total_iterations': self.total_iterations,
             'total_points': self.total_points,
@@ -677,15 +779,15 @@ class SlidingWindowExperiment(Node):
             'screen_clearance_px': self.screen_clearance_px,
             'bounding_box': self.bounding_box,
             'start_position': self.start_position.tolist(),
-            'quarter_size': self.quarter_size,
+            'display_window': 'two_segments',
             'fixed_cloud_size': self.fixed_cloud_size,
             'max_forward_speed': self.max_forward_speed,
-            'max_backward_speed': self.max_backward_speed,
             'search_ahead': self.search_ahead,
             'search_behind': self.search_behind,
             'detection_radius': self.detection_radius,
             'detection_center_fraction': DETECTION_CENTER_FRACTION,
             'show_detection': self.show_detection,
+            'show_scale': self.show_scale,
             'motion_scaling': self.scaling.get_info(),
         })
 
@@ -765,15 +867,18 @@ class SlidingWindowExperiment(Node):
 
         pos = self.detect_pos
         if tracking:
-            idx, dist = self._nearest_in_window(pos, progress)
+            # Search from the dot itself: progress lags it slightly (30Hz,
+            # smoothed, rate-limited), so falling back to progress would make
+            # the dot snap backward whenever the tool left the path.
+            idx, dist = self._nearest_in_window(pos, max(progress, self.touched_idx))
             detected = dist <= self.detection_radius
-            # On the path: dot follows the tool live. Off it: dot stays at
-            # the last progress point so it can't jump to another part.
-            shown = idx if detected else progress
-            self._publish_target_marker(self.trajectory_points[shown])
-            # The incision opens up to the furthest point reached, right at the dot
-            if self.incision and shown > self.cut_idx:
-                self.cut_idx = shown
+            advanced = detected and idx > self.touched_idx
+            if advanced:
+                self.touched_idx = idx
+            # Forward only: the dot holds the furthest point touched, so neither
+            # leaving the path nor jitter behind it can move the dot back.
+            self._publish_target_marker(self.trajectory_points[self.touched_idx])
+            if self.incision and advanced:
                 self._publish_window(progress, force=True, with_marker=False)
         else:
             detected = np.linalg.norm(pos - self.start_position) <= self.detection_radius
@@ -815,15 +920,66 @@ class SlidingWindowExperiment(Node):
                     self.bag_writer.write(topic, serialize_message(msg), stamp_ns)
             self.last_video_time[side] = now
 
-    def _mtm_cb(self, msg):
-        """Process MTM state update."""
+    def _mtm_cp_cb(self, msg):
+        """Hand (MTM) pose."""
         p, q = msg.pose.position, msg.pose.orientation
         self.mtm_position = {'x': p.x, 'y': p.y, 'z': p.z}
         self.mtm_orientation = {'x': q.x, 'y': q.y, 'z': q.z, 'w': q.w}
+        self.mtm_cp_count += 1
+
+    def _mtm_cv_cb(self, msg):
+        """Hand (MTM) linear and angular velocity."""
+        v, w = msg.twist.linear, msg.twist.angular
+        self.mtm_velocity = {'x': v.x, 'y': v.y, 'z': v.z}
+        self.mtm_angular_velocity = {'x': w.x, 'y': w.y, 'z': w.z}
+        self.mtm_speed = float(np.linalg.norm([v.x, v.y, v.z]))
+        self.mtm_cv_count += 1
+
+    def _clutch_cb(self, msg):
+        """Clutch pedal: count presses so clutching can be analysed per trial."""
+        pressed = bool(msg.buttons and msg.buttons[0])
+        if pressed and not self.clutch_pressed:
+            self.clutch_count += 1
+            self._record_to_bag('event', {'event': 'clutch_press', 'iteration': self.current_iter,
+                                          'clutch_count': self.clutch_count})
+        self.clutch_pressed = pressed
 
     def _scale_timer_cb(self):
         """Publish motion scaling at 30Hz."""
-        self.scale_pub.publish(Float32(data=self.scaling.get_current_scale()))
+        scale = self.scaling.get_current_scale()
+        self.scale_pub.publish(Float32(data=scale))
+        if self.show_scale and not self.experiment_done:
+            self._publish_scale_display(scale)
+
+    def _start_overlay(self):
+        """Launch scale_overlay.py; the scale is sent to it over stdin."""
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'scale_overlay.py')
+        try:
+            self._overlay = subprocess.Popen([sys.executable, script], stdin=subprocess.PIPE, text=True)
+        except OSError as e:
+            self.get_logger().error(f"Could not start the scale overlay: {e}")
+
+    def _publish_scale_display(self, scale, hide=False):
+        """Send the current scale to the on-screen overlay, e.g. "1.5x" (only
+        when the text changes); an empty line hides it."""
+        text = '' if hide else f'{scale:.{SCALE_DECIMALS}f}x'
+        if text == self._scale_text or self._overlay is None or self._overlay.poll() is not None:
+            return
+        try:
+            self._overlay.stdin.write(text + '\n')
+            self._overlay.stdin.flush()
+            self._scale_text = text
+        except (BrokenPipeError, ValueError):
+            self._overlay = None
+
+    def _stop_overlay(self):
+        if getattr(self, '_overlay', None) is not None:
+            try:
+                self._overlay.stdin.close()
+                self._overlay.wait(timeout=2)
+            except Exception:
+                self._overlay.kill()
+            self._overlay = None
 
     def _republish_timer_cb(self):
         """Republish trajectory at 10Hz for rendering stability."""
@@ -886,6 +1042,10 @@ class SlidingWindowExperiment(Node):
         if not init:
             if now - self.last_status_time > 0.5:
                 self.get_logger().info(f"Touch DOT to begin (dist: {dist_to_start*1000:.1f}mm)")
+                if self.mtm_cp_count == 0 or self.mtm_cv_count == 0:
+                    self.get_logger().warn(
+                        f"No hand data yet from /{self.mtm}/measured_cp or measured_cv -- "
+                        f"is the dVRK running? Hand position/velocity won't be recorded.")
                 self.last_status_time = now
 
             if dist_to_start <= self.detection_radius:
@@ -985,23 +1145,15 @@ class SlidingWindowExperiment(Node):
         # Progress follows the detection zone (see DETECTION_CENTER_FRACTION),
         # the same zone the start dot and the optional ring use
         detect = self.detect_pos_smoothed if self.detect_pos_smoothed is not None else pos
-        self.closest_idx, self.detect_dist = self._nearest_in_window(detect, current_progress)
-
-        if self.detect_dist > self.detection_radius:
-            return current_progress, False
+        self.closest_idx, self.detect_dist = self._nearest_in_window(
+            detect, max(current_progress, self.touched_idx))
+        if self.detect_dist <= self.detection_radius:
+            self.touched_idx = max(self.touched_idx, self.closest_idx)
 
         with self.state_lock:
-            target_progress = self.closest_idx
-
-            if target_progress > current_progress:
-                max_step = self.max_forward_speed
-                new_progress = min(target_progress, current_progress + max_step)
-            elif target_progress < current_progress:
-                max_step = self.max_backward_speed
-                new_progress = max(target_progress, current_progress - max_step)
-            else:
-                new_progress = current_progress
-
+            # Progress catches up to the furthest point touched, even if the
+            # tool has since left the path, and never moves backward
+            new_progress = min(self.touched_idx, current_progress + self.max_forward_speed)
             new_progress = max(0, min(self.total_points - 1, new_progress))
             self.progress_idx = new_progress
 
@@ -1014,15 +1166,12 @@ class SlidingWindowExperiment(Node):
 
     def _get_display_window(self, progress):
         """
-        Quarter-stepped reveal window: always shows two adjacent quarters of
-        the full trajectory. Starts on Q1+Q2; once progress passes into Q2
-        (Q1 complete), reveals Q2+Q3; once progress passes into Q3 (Q2
-        complete), reveals Q3+Q4 and stays there through Q4 (there's no Q5).
+        Rolling window: the segment being traced plus the next one. Once
+        progress enters the next segment, the completed one drops out.
         """
-        quarter = min(3, progress // self.quarter_size)
-        window_idx = min(quarter, 2)
-        start = window_idx * self.quarter_size
-        end = self.total_points if window_idx == 2 else start + 2 * self.quarter_size
+        seg = self._get_segment_for_point(progress)
+        start = self.segment_boundaries[seg]
+        end = self.segment_boundaries[seg + 2] if seg + 2 < len(self.segment_boundaries) else self.total_points
         return start, end
 
     def _get_segment_for_point(self, point_idx):
@@ -1052,7 +1201,7 @@ class SlidingWindowExperiment(Node):
 
         if self.incision:
             # Green shows only what's still ahead of the cut
-            visible_start = min(max(visible_start, self.cut_idx), visible_end - 1)
+            visible_start = min(max(visible_start, self.touched_idx), visible_end - 1)
         visible_points = self.trajectory_points[visible_start:visible_end]
 
         if len(visible_points) == 0:
@@ -1069,7 +1218,8 @@ class SlidingWindowExperiment(Node):
         self.traj_pub.publish(pc)
         self.traj_size_pub.publish(Float32(data=self.trail_size))
         if self.incision:
-            self._publish_cut(self.trajectory_points32[:self.cut_idx + 1])
+            # Only the current window: completed segments are gone entirely
+            self._publish_cut(self.trajectory_points32[self._get_display_window(progress)[0]:self.touched_idx + 1])
         if with_marker:
             self._publish_target_marker(self.trajectory_points[progress])
 
@@ -1079,13 +1229,13 @@ class SlidingWindowExperiment(Node):
 
     def _publish_cut(self, points32):
         """Publish the traced (cut) part of the path (a list of Point32),
-        padded to total_points so the cloud size never changes."""
+        padded to fixed_cloud_size so the cloud size never changes."""
         pc = PointCloud(check_fields=False)
         pc.header.stamp = self.get_clock().now().to_msg()
         pc.header.frame_id = 'CameraFrame'
         pad = points32[-1] if points32 else Point32(
             x=HIDDEN_POSITION[0], y=HIDDEN_POSITION[1], z=HIDDEN_POSITION[2])
-        pc.points = list(points32) + [pad] * (self.total_points - len(points32))
+        pc.points = list(points32) + [pad] * (self.fixed_cloud_size - len(points32))
         self.cut_pub.publish(pc)
         self.cut_size_pub.publish(Float32(data=self.trail_size))
 
@@ -1115,7 +1265,7 @@ class SlidingWindowExperiment(Node):
         self.traj_pub.publish(pc)
         self.traj_size_pub.publish(Float32(data=10.0))
         self._publish_target_marker(self.start_position)
-        self.cut_idx = 0
+        self.touched_idx = 0
         if self.incision:
             self._publish_cut([])
 
@@ -1181,6 +1331,8 @@ class SlidingWindowExperiment(Node):
             if self.show_detection:
                 self._publish_detection_ring(HIDDEN_POSITION, True)
                 self._publish_detection_ring(HIDDEN_POSITION, False)
+            if self.show_scale:
+                self._publish_scale_display(0.0, hide=True)
             time.sleep(0.03)
 
         self.get_logger().info("Trail cleared -- experiment done")
@@ -1199,7 +1351,10 @@ class SlidingWindowExperiment(Node):
             'comprehensive': '/bezier_comprehensive',
         }
         topic = topic_map.get(topic_suffix, '/bezier_events')
-        stamp_ns = self.get_clock().now().nanoseconds
+        try:
+            stamp_ns = self.get_clock().now().nanoseconds
+        except Exception:
+            stamp_ns = time.time_ns()  # clock unavailable after Ctrl+C shutdown
 
         with self.bag_lock:
             if not self.bag_closed:
@@ -1238,6 +1393,16 @@ class SlidingWindowExperiment(Node):
             'psm2_velocity_magnitude': self.psm_vel_mag,
             'mtm_position': self.mtm_position,
             'mtm_orientation': self.mtm_orientation,
+            'mtm_velocity': self.mtm_velocity,
+            'mtm_angular_velocity': self.mtm_angular_velocity,
+            'mtm_speed': self.mtm_speed,
+            'clutch': self.clutch_pressed,
+            'clutch_count': self.clutch_count,
+            # Path curvature (1/m) at the nearest point, and whether the tool tip
+            # is within the detection zone of the path (i.e. actually tracing it)
+            'curvature': float(self.trajectory_curvatures[self.closest_idx]),
+            'detect_dist': float(self.detect_dist) if self.detect_dist < float('inf') else None,
+            'on_track': bool(self.detect_dist <= self.detection_radius),
         })
 
     def _log_config(self):
@@ -1246,29 +1411,36 @@ class SlidingWindowExperiment(Node):
         self.get_logger().info(f"Segments: {self.num_segments}, Points: {self.total_points}")
         self.get_logger().info(f"Iterations: {self.total_iterations}")
         self.get_logger().info(f"Scaling: {self.scaling.mode}, ratios: {self.scaling.fixed_ratios}")
-        self.get_logger().info(f"Display window: quarter-stepped, {self.quarter_size} pts/quarter")
+        self.get_logger().info(f"Display window: rolling, {self.fixed_cloud_size} pts max (2 segments)")
         self.get_logger().info(f"Fixed cloud size: {self.fixed_cloud_size} points")
         self.get_logger().info(f"Search window: {self.search_behind} behind, {self.search_ahead} ahead")
-        self.get_logger().info(f"Speed limits: fwd={self.max_forward_speed}, back={self.max_backward_speed} pts/frame")
+        self.get_logger().info(f"Speed limit: fwd={self.max_forward_speed} pts/frame (progress never moves backward)")
 
-    def shutdown(self):
-        """Clean shutdown with data saving."""
-        self.get_logger().info("Shutting down...")
-
+    def close_bag(self, interrupted=False):
+        """Record session_end and close the bag (writes metadata.yaml). Safe to
+        call more than once, and after rclpy has already shut down (Ctrl+C)."""
+        self._stop_overlay()
+        if self.bag_closed:
+            return
         self._record_to_bag('session_end', {
             'event': 'session_end',
+            'interrupted': interrupted,
             'iterations_completed': self.current_iter,
             'motion_scaling_info': self.scaling.get_info(),
         })
-
         with self.bag_lock:
             if not self.bag_closed:
                 self.bag_closed = True
                 if hasattr(self.bag_writer, 'close'):
                     self.bag_writer.close()
-                self.get_logger().info(f"Saved: {self.bag_path}")
+                print(f"Saved: {self.bag_path}" + (" (interrupted)" if interrupted else ""), flush=True)
 
-        rclpy.shutdown()
+    def shutdown(self):
+        """Clean shutdown with data saving."""
+        self.get_logger().info("Shutting down...")
+        self.close_bag()
+        if rclpy.ok():
+            rclpy.shutdown()
 
     def spin(self):
         """Block the calling (main) thread until the background spin thread exits."""
@@ -1280,18 +1452,26 @@ def main():
     parser = argparse.ArgumentParser(description='Sliding Window Bezier Trajectory Experiment')
 
     parser.add_argument('--participant', required=True, help='Participant ID')
-    parser.add_argument('--segments', type=int, default=8, help='Number of segments')
+    parser.add_argument('--segments', type=int, default=20, help='Number of segments')
     parser.add_argument('--arc-length', type=float, default=None,
-                        help='Segment length in meters (walk: default 0.035; random: default 0.05; '
+                        help='Segment length in meters (chain: default 0.08; walk: default 0.035; random: default 0.05; '
                              'unused by loop)')
     parser.add_argument('--trail-size', type=float, default=2.0,
                         help='Rendered point size of the trajectory trail')
     parser.add_argument('--pattern', choices=list(SURGICAL_PATTERNS) + ['random'], default='random',
                         help='Surgical layout pattern (default: a random one each run)')
+    parser.add_argument('--trial-label', type=str, default=None,
+                        help='Condition name saved in the bag metadata, e.g. practice, fixed, step, quadratic')
+    parser.add_argument('--seed', type=int, default=None,
+                        help='Random seed: the same seed and settings give the same path')
+    parser.add_argument('--mtm', choices=['MTMR', 'MTML'], default='MTMR',
+                        help='Leader arm whose hand position/velocity is recorded (default: MTMR, drives PSM2)')
     parser.add_argument('--no-incision', action='store_true',
                         help="Don't color the traced part of the path as an opened incision")
-    parser.add_argument('--layout', choices=['surgical', 'walk', 'loop', 'random'], default='surgical',
-                        help='surgical: path shaped like a surgical training exercise (default); '
+    parser.add_argument('--layout', choices=['chain', 'surgical', 'walk', 'loop', 'random'], default='chain',
+                        help='chain: long path whose finished segments are removed and whose space '
+                             'can be reused (default); '
+                             'surgical: one shape from a surgical training exercise, best with --segments 8; '
                              'walk: free-form path that never crosses or hides behind itself; '
                              'loop: same guarantee, as one loop around the view center; '
                              'random: original random walk, which can cross itself')
@@ -1312,7 +1492,8 @@ def main():
     # Raised from 10/50 so progress (and the live red dot, which searches the
     # same window) keeps up with fast movement: ~125mm/s, ~20mm ahead
     parser.add_argument('--max-forward-speed', type=int, default=25)
-    parser.add_argument('--max-backward-speed', type=int, default=3)
+    parser.add_argument('--max-backward-speed', type=int, default=None,
+                        help='No longer used: progress only moves forward')
     parser.add_argument('--points-per-segment', type=int, default=200)
     parser.add_argument('--search-ahead', type=int, default=120)
     parser.add_argument('--search-behind', type=int, default=20)
@@ -1320,7 +1501,10 @@ def main():
     parser.add_argument('--bounding-box', type=str, help='"x_min,x_max,y_min,y_max,z_min,z_max"')
     parser.add_argument('--start-position', type=str, help='"x,y,z"')
     parser.add_argument('--detection-radius', type=float, default=DEFAULT_DETECTION_RADIUS,
-                        help='Radius (m) of the detection zone around the jaw tip (default: 0.004)')
+                        help='Radius (m) of the detection zone around the jaw tip (default: 0.0045)')
+    parser.add_argument('--show-scale', action='store_true',
+                        help='Show the current motion scale (e.g. "1.5x") at the top of the view; '
+                             'the path keeps clear of the top 16 mm for it')
     parser.add_argument('--show-detection', action='store_true',
                         help='Draw the detection zone as a ring around the tool tip')
     parser.add_argument('--proximity-threshold', type=float, default=None,
@@ -1355,6 +1539,9 @@ def main():
             sys.exit(1)
         bbox = {'x_min': p[0], 'x_max': p[1], 'y_min': p[2], 'y_max': p[3], 'z_min': p[4], 'z_max': p[5]}
 
+    if args.max_backward_speed is not None:
+        print("Note: --max-backward-speed is ignored; progress now only moves forward")
+
     if args.proximity_threshold is not None:
         print("Note: --proximity-threshold is replaced by --detection-radius (one zone for the start dot "
               "and the path); ignoring it")
@@ -1370,6 +1557,7 @@ def main():
             sys.exit(1)
 
     rclpy.init()
+    exp = None
     try:
         exp = SlidingWindowExperiment(
             participant_id=args.participant,
@@ -1381,10 +1569,10 @@ def main():
             bounding_box=bbox,
             start_position=start,
             max_forward_speed=args.max_forward_speed,
-            max_backward_speed=args.max_backward_speed,
             points_per_segment=args.points_per_segment,
             detection_radius=args.detection_radius,
             show_detection=args.show_detection,
+            show_scale=args.show_scale,
             search_ahead=args.search_ahead,
             search_behind=args.search_behind,
             arc_length=args.arc_length,
@@ -1392,11 +1580,19 @@ def main():
             layout=args.layout,
             pattern=None if args.pattern == 'random' else args.pattern,
             incision=not args.no_incision,
+            mtm=args.mtm,
+            trial_label=args.trial_label,
+            seed=args.seed,
         )
         exp.spin()
     except KeyboardInterrupt:
         print("\nInterrupted")
     finally:
+        # Ctrl+C doesn't raise KeyboardInterrupt here: rclpy shuts the context
+        # down and spin() simply returns. Either way, close the bag so it has a
+        # metadata.yaml and can be read.
+        if exp is not None:
+            exp.close_bag(interrupted=not exp.experiment_done)
         if rclpy.ok():
             rclpy.shutdown()
 
@@ -1416,8 +1612,8 @@ Examples:
     # Three iterations with different scaling ratios
     python bezier_collector.py --participant P001 --segments 4 --fixed "0.5,1.0,2.0"
 
-    # Custom closest-point search window (display window is quarter-stepped
-    # automatically and not independently configurable, see --segments)
+    # Custom closest-point search window (the display window always shows two
+    # joined segments, see --segments)
     python bezier_collector.py --participant P001 --segments 4 --fixed "1.0" \
         --search-ahead 75 --search-behind 30
 
@@ -1432,8 +1628,12 @@ Examples:
 
 Arguments:
     --participant          Participant ID (required)
-    --layout               surgical (default): path shaped like a surgical
-                            training exercise, see --pattern. Open patterns
+    --layout               chain (default): long open path, shown two joined
+                            segments at a time. Finished segments are removed
+                            and can't be touched, so later ones may overlap them;
+                            segments on screen together never overlap.
+                           surgical: one shape from a surgical training
+                            exercise, see --pattern; use --segments 8. Open patterns
                             end away from the start dot; return to the dot
                             between iterations.
                            walk: free-form path in any direction
@@ -1441,11 +1641,9 @@ Arguments:
                             screen, ending back at the start dot. loop: same guarantee, as one loop
                             around the view center. random: the original
                             random walk, which can cross itself.
-    --segments             Number of Bezier segments (default: 8). Also sets the
-                            quarter-stepped display window (see _get_display_window):
-                            the full trajectory is split into quarters and revealed
-                            two at a time (Q1+Q2 -> Q2+Q3 -> Q3+Q4) as each quarter
-                            is completed -- not independently configurable.
+    --segments             Number of Bezier segments (default: 20). Two joined
+                            segments show at a time (S1+S2 -> S2+S3 -> ...), and
+                            each one is removed once completed.
     --fixed                Comma-separated scaling ratios (required unless --adaptive)
     --adaptive             Use adaptive scaling mode
     --bounding-box         Workspace bounds "x_min,x_max,y_min,y_max,z_min,z_max"
@@ -1454,11 +1652,11 @@ Arguments:
                             DEFAULT_BOUNDING_BOX). Use z_min == z_max for a
                             flat path. --layout random uses RANDOM_LAYOUT_BOX.
     --max-forward-speed    Max forward progress per frame (default: 25)
-    --max-backward-speed   Max backward progress per frame (default: 3)
     --search-ahead         Search window ahead for closest point (default: 120)
     --search-behind        Search window behind for closest point (default: 20)
     --points-per-segment   Sampling density per segment (default: 200)
-    --arc-length           Segment length in meters. walk: default 0.035
+    --arc-length           Segment length in meters. chain: default 0.08.
+                            walk: default 0.035
                             (longer is shortened automatically if the walk
                             can't keep clearance). random: default 0.05,
                             above ~0.06 segments often don't fit the box.
@@ -1474,7 +1672,7 @@ Arguments:
                            Proportions, rotation and direction vary each run.
     --no-incision          Don't color the traced part of the path dark red
     --detection-radius     Radius in meters of the detection zone around the
-                            jaw tip (default: 0.004). The path or start dot
+                            jaw tip (default: 0.0045). The path or start dot
                             counts as touched when inside it.
     --show-detection       Draw the detection zone as a ring around the tool
                             tip: "on" color while the path/start dot is inside

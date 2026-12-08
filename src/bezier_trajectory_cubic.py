@@ -723,3 +723,66 @@ def generate_surgical_pattern(bounding_box, num_segments, pattern=None, rng=None
         segments = [CubicBezierSegment(s.P3, s.P2, s.P1, s.P0) for s in reversed(segments)]
 
     return fill_bounding_box(segments, bounding_box, max_aspect_stretch=1.0), name, closed
+
+
+def generate_rolling_chain(bounding_box, num_segments, seg_length, min_clearance_px=40,
+                           corner_prob=0.2, max_attempts=5000, rng=None):
+    """Long open path for a rolling two-segment display: only the current and
+    next segment are ever on screen, and finished segments are gone.
+
+    Each segment must keep min_clearance_px on screen from itself and from the
+    segment before it (the only one it is shown with). It may freely overlap
+    anything older, so a long path can reuse the same screen space.
+
+    Segments join smoothly into arcs and S-bends, with a sharp corner at a
+    fraction corner_prob of the joins. Returns a list of num_segments
+    CubicBezierSegment, or None if it couldn't be built (try a shorter
+    seg_length).
+    """
+    rng = rng or np.random.default_rng()
+    bb = bounding_box
+    lo = np.array([bb['x_min'], bb['y_min'], bb['z_min']])
+    hi = np.array([bb['x_max'], bb['y_max'], bb['z_max']])
+    margin = 0.1 * (hi - lo)
+    w_lo, w_hi = lo + margin, hi - margin
+    tol = 1e-9
+
+    def direction(a):
+        return np.array([np.cos(a), np.sin(a), 0.0])
+
+    start = w_lo + rng.uniform(0, 1, 3) * (w_hi - w_lo)
+    segments, end_headings = [], []
+    fails = 0
+    for _ in range(max_attempts):
+        if len(segments) == num_segments:
+            break
+        P0 = segments[-1].P3 if segments else start
+        h = end_headings[-1] if segments else rng.uniform(0, 2 * np.pi)
+        if segments and rng.random() < corner_prob:
+            h += rng.choice([-1.0, 1.0]) * np.radians(rng.uniform(60, 120))
+        a = h + np.radians(rng.uniform(-60, 60))
+        length = seg_length * rng.uniform(0.8, 1.2)
+        P3 = P0 + length * direction(a)
+        P3[2] = rng.uniform(w_lo[2], w_hi[2])
+        # End heading mirrors the turn for an arc, or undoes it for an S-bend
+        e = a + (a - h) * rng.uniform(-1, 1)
+        dz = np.array([0.0, 0.0, (P3[2] - P0[2]) / 3])
+        seg = CubicBezierSegment(P0, P0 + length / 3 * direction(h) + dz,
+                                 P3 - length / 3 * direction(e) - dz, P3)
+
+        pts = np.asarray(seg.sample_points(40))
+        ok = not (np.any(pts < lo - tol) or np.any(pts > hi + tol))
+        if ok:
+            window = np.vstack([np.asarray(segments[-1].sample_points(40))[:-1], pts]) if segments else pts
+            ok = projected_clearance_px(window, closed=False) >= min_clearance_px
+        if ok:
+            segments.append(seg)
+            end_headings.append(e)
+            fails = 0
+        else:
+            fails += 1
+            if fails > 60 and segments:  # boxed in: back up one segment
+                segments.pop()
+                end_headings.pop()
+                fails = 0
+    return segments if len(segments) == num_segments else None

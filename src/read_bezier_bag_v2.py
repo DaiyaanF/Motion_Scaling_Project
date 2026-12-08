@@ -139,6 +139,19 @@ class SlidingWindowBagReader:
             scaling = record.get('motion_scaling', {})
             flat['scale'] = scaling.get('current_scale')
 
+            # Hand (MTM) pose and velocity, HRSV frame (empty in bags recorded
+            # before the collector subscribed to the ROS2 dVRK topics)
+            for key, prefix in (('mtm_position', 'mtm_'), ('mtm_velocity', 'mtm_v')):
+                vec = record.get(key) or {}
+                for axis in ('x', 'y', 'z'):
+                    flat[prefix + axis] = vec.get(axis)
+            flat['mtm_speed'] = record.get('mtm_speed')
+            flat['clutch'] = record.get('clutch')
+            flat['clutch_count'] = record.get('clutch_count')
+            flat['curvature'] = record.get('curvature')
+            flat['detect_dist'] = record.get('detect_dist')
+            flat['on_track'] = record.get('on_track')
+
             flat_data.append(flat)
 
         return pd.DataFrame(flat_data)
