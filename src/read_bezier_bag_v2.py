@@ -151,6 +151,7 @@ class SlidingWindowBagReader:
             flat['curvature'] = record.get('curvature')
             flat['detect_dist'] = record.get('detect_dist')
             flat['on_track'] = record.get('on_track')
+            flat['on_dot'] = record.get('on_dot')  # None in bags recorded before it existed
 
             flat_data.append(flat)
 

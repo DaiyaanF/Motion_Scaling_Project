@@ -31,6 +31,7 @@ Usage (from Motion_Scaling_Project/src, with dVRK, AMBF and the teleop running):
     python run_study.py P01 --set shown      # runs 10-12 only
     python run_study.py P01 --start-at 5     # resume from run 5
     python run_study.py P01 --only 3         # just run 3 (e.g. to redo it)
+    python run_study.py P01 --arm left       # participant uses the left hand (MTML/PSM1)
     python run_study.py --plan               # print the schedules and exit
     python run_study.py P01 -- --no-incision # anything after -- goes to every run
 
@@ -131,6 +132,8 @@ def main():
     ap.add_argument('--only', type=int, choices=range(1, 13), metavar='N', help='run just run N (1-12)')
     ap.add_argument('--plan', action='store_true', help='print the schedules and exit')
     ap.add_argument('--no-ring', action='store_true', help='hide the detection ring around the tip')
+    ap.add_argument('--arm', choices=['right', 'left'], default='right',
+                    help='hand the participant uses: right = MTMR/PSM2 (default), left = MTML/PSM1')
     argv = sys.argv[1:]
     extra = []
     if '--' in argv:
@@ -154,14 +157,26 @@ def main():
     pdir.mkdir(parents=True, exist_ok=True)
     log_path = pdir / 'study_log.csv'
     new_log = not log_path.exists()
-    common = ['--participant', a.participant] + ([] if a.no_ring else ['--show-detection']) + extra
+    header = ['run', 'label', 'bag', 'started', 'finished', 'exit_code', 'operator_note', 'arm']
+    if not new_log:
+        # Logs written before the arm option: add the column to their header
+        lines = log_path.read_text().splitlines(keepends=True)
+        if lines and lines[0].strip() == ','.join(header[:-1]):
+            lines[0] = ','.join(header) + '\n'
+            log_path.write_text(''.join(lines))
+        used = {row.get('arm') for row in csv.DictReader(open(log_path))} - {None, ''}
+        if used and used != {a.arm}:
+            print(f'Note: earlier runs for {a.participant} used the {"/".join(sorted(used))} arm; '
+                  f'this session uses the {a.arm} arm.')
+    common = (['--participant', a.participant, '--arm', a.arm]
+              + ([] if a.no_ring else ['--show-detection']) + extra)
 
-    print(f'Participant {a.participant}: {len(numbered)} run(s). Log: {log_path}\n')
+    print(f'Participant {a.participant} ({a.arm} arm): {len(numbered)} run(s). Log: {log_path}\n')
     print_plan(numbered)
     with open(log_path, 'a', newline='') as fh:
         log = csv.writer(fh)
         if new_log:
-            log.writerow(['run', 'label', 'bag', 'started', 'finished', 'exit_code', 'operator_note'])
+            log.writerow(header)
         idx = 0
         while idx < len(numbered):
             n, r = numbered[idx]
@@ -182,7 +197,7 @@ def main():
             print(f'\nRun {n} ended (exit {code}), saved as {bag or "?"}')
             nxt = ask('Enter = keep and continue, r = redo this run, q = quit: ', ('', 'r', 'q'))
             note = {'': 'kept', 'r': 'redo', 'q': 'kept'}[nxt]
-            log.writerow([n, r['label'], bag, started, datetime.now().isoformat(timespec='seconds'), code, note])
+            log.writerow([n, r['label'], bag, started, datetime.now().isoformat(timespec='seconds'), code, note, a.arm])
             fh.flush()
             if nxt == 'q':
                 break
