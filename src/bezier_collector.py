@@ -133,6 +133,11 @@ CHAIN_DEFAULT_SEG_LENGTH = 0.08
 # are on the curve. A mid-jaw 12mm zone was tried and felt far too loose.
 DETECTION_CENTER_FRACTION = 1.0
 DEFAULT_DETECTION_RADIUS = 0.0045
+
+# Which hand the participant uses. Teleop (mtm_psm_pair_run.py) pairs MTMR with
+# PSM2 and MTML with PSM1 and applies /ambf/teleop/scale to both, so choosing an
+# arm only changes which leader and tool this script records and tracks.
+ARMS = {'right': ('MTMR', 'psm2'), 'left': ('MTML', 'psm1')}
 # Live feedback (red dot + detection ring) is published straight from the PSM
 # state callback, capped at this rate.
 FEEDBACK_MAX_HZ = 100.0
@@ -326,7 +331,7 @@ class SlidingWindowExperiment(Node):
                  show_detection=False,
                  search_ahead=120, search_behind=20,
                  arc_length=None, trail_size=2.0, layout='chain', pattern=None,
-                 incision=True, mtm='MTMR', trial_label=None, seed=None,
+                 incision=True, arm='right', trial_label=None, seed=None,
                  show_scale=False):
 
         super().__init__('sliding_window_experiment')
@@ -360,8 +365,9 @@ class SlidingWindowExperiment(Node):
         self.rng = np.random.default_rng(seed)
         if seed is not None:
             np.random.seed(seed)  # the 'random' layout's generator uses np.random
-        # Leader arm whose hand pose/velocity is recorded (MTMR drives PSM2)
-        self.mtm = mtm
+        # Hand in use: its leader (MTM) pose/velocity is recorded and its tool (PSM) is tracked
+        self.arm = arm
+        self.mtm, self.psm = ARMS[arm]
         # 'surgical' layout: one of SURGICAL_PATTERNS, or None for a random one
         self.pattern = pattern
         self.path_closed = True
@@ -447,6 +453,7 @@ class SlidingWindowExperiment(Node):
         self.detect_pos_smoothed = None
         self.detect_buffer = deque(maxlen=3)
         self.detect_dist = float('inf')
+        self.on_dot = False  # tool is holding the red dot (see _advance_dot)
         self.last_feedback_time = 0.0
 
         # MTM (hand) state, from /<mtm>/measured_cp and /<mtm>/measured_cv. Both are
@@ -563,10 +570,10 @@ class SlidingWindowExperiment(Node):
         self.zone_off_pub = self.create_publisher(PointCloud, '/ambf/env/World/detection_zone_off', 10)
         self.zone_on_size_pub = self.create_publisher(Float32, '/ambf/env/World/detection_zone_on/radius', latched_qos)
         self.zone_off_size_pub = self.create_publisher(Float32, '/ambf/env/World/detection_zone_off/radius', latched_qos)
-        self.dist_pub = self.create_publisher(Float32, '/ambf/env/psm2/trajectory_dist', 1)
+        self.dist_pub = self.create_publisher(Float32, f'/ambf/env/{self.psm}/trajectory_dist', 1)
         self.scale_pub = self.create_publisher(Float32, '/ambf/teleop/scale', latched_qos)
 
-        self.create_subscription(RigidBodyState, '/ambf/env/psm2/toolyawlink/State', self._psm_cb, 1)
+        self.create_subscription(RigidBodyState, f'/ambf/env/{self.psm}/toolyawlink/State', self._psm_cb, 1)
         self.create_subscription(
             CompressedImage, '/ambf/env/cameras/cameraL/ImageData/compressed',
             lambda m: self._camera_cb(m, 'left'), 1)
@@ -764,7 +771,9 @@ class SlidingWindowExperiment(Node):
             'participant_id': self.participant_id,
             'trial_label': self.trial_label,
             'seed': self.seed,
+            'arm': self.arm,
             'mtm': self.mtm,
+            'psm': self.psm,
             'mtm_frame': 'HRSV',
             'corner_indices': self.corner_indices,
             'corner_angle_deg': CORNER_ANGLE_DEG,
@@ -848,6 +857,31 @@ class SlidingWindowExperiment(Node):
         i = int(np.argmin(d))
         return start + i, float(d[i])
 
+    def _advance_dot(self, pos):
+        """Move the red dot forward only while the tool is holding it.
+
+        The tool holds the dot when the dot is inside its detection sphere. The
+        dot then moves to the path point nearest the tool, searching forward
+        only along the stretch of path that stays inside the sphere without a
+        break. Touching some other part of the curve -- further ahead, or
+        across a bend -- does nothing, so the path can't be skipped and the dot
+        never jumps. After losing the dot, the participant must come back to it.
+
+        Returns (on_dot, advanced).
+        """
+        with self.state_lock:
+            t = self.touched_idx
+            end = min(self.total_points, t + self.search_ahead)
+            d = np.linalg.norm(self.trajectory_points[t:end] - pos, axis=1)
+            if d.size == 0 or d[0] > self.detection_radius:
+                return False, False
+            gaps = np.flatnonzero(d > self.detection_radius)
+            run = d[:gaps[0]] if gaps.size else d
+            i = int(np.argmin(run))
+            if i > 0:
+                self.touched_idx = t + i
+            return True, i > 0
+
     def _publish_live_feedback(self):
         """Red dot and detection ring, updated on every PSM state message
         (capped at FEEDBACK_MAX_HZ) instead of the 30Hz main loop, using the
@@ -867,16 +901,10 @@ class SlidingWindowExperiment(Node):
 
         pos = self.detect_pos
         if tracking:
-            # Search from the dot itself: progress lags it slightly (30Hz,
-            # smoothed, rate-limited), so falling back to progress would make
-            # the dot snap backward whenever the tool left the path.
-            idx, dist = self._nearest_in_window(pos, max(progress, self.touched_idx))
-            detected = dist <= self.detection_radius
-            advanced = detected and idx > self.touched_idx
-            if advanced:
-                self.touched_idx = idx
-            # Forward only: the dot holds the furthest point touched, so neither
-            # leaving the path nor jitter behind it can move the dot back.
+            # Only this (raw tip, up to 100Hz) moves the dot; see _advance_dot.
+            # The ring shows whether the tool is holding the dot.
+            detected, advanced = self._advance_dot(pos)
+            self.on_dot = detected
             self._publish_target_marker(self.trajectory_points[self.touched_idx])
             if self.incision and advanced:
                 self._publish_window(progress, force=True, with_marker=False)
@@ -997,7 +1025,7 @@ class SlidingWindowExperiment(Node):
 
         if self.psm_pos is None:
             if now - self.last_status_time > 2.0:
-                self.get_logger().warn("Waiting for PSM2 data...")
+                self.get_logger().warn(f"Waiting for {self.psm.upper()} data...")
                 self.last_status_time = now
             return
 
@@ -1087,6 +1115,8 @@ class SlidingWindowExperiment(Node):
 
             if self.detect_dist > self.detection_radius:
                 status = "OFF TRACK"
+            elif not self.on_dot:
+                status = "LOST DOT (go back to it)"
             elif self.closest_idx == search_end - 1:
                 status = "AT EDGE (fwd)"
             elif self.closest_idx == search_start:
@@ -1145,15 +1175,16 @@ class SlidingWindowExperiment(Node):
         # Progress follows the detection zone (see DETECTION_CENTER_FRACTION),
         # the same zone the start dot and the optional ring use
         detect = self.detect_pos_smoothed if self.detect_pos_smoothed is not None else pos
+        # detect_dist / on_track: distance from the tip to the nearby path
+        # (kept for analysis). It no longer moves the dot: only holding the
+        # dot does (_advance_dot, in _publish_live_feedback).
         self.closest_idx, self.detect_dist = self._nearest_in_window(
             detect, max(current_progress, self.touched_idx))
-        if self.detect_dist <= self.detection_radius:
-            self.touched_idx = max(self.touched_idx, self.closest_idx)
 
         with self.state_lock:
-            # Progress catches up to the furthest point touched, even if the
-            # tool has since left the path, and never moves backward
+            # Progress catches up to the dot, and never moves backward
             new_progress = min(self.touched_idx, current_progress + self.max_forward_speed)
+            new_progress = max(current_progress, new_progress)  # never backward
             new_progress = max(0, min(self.total_points - 1, new_progress))
             self.progress_idx = new_progress
 
@@ -1266,6 +1297,7 @@ class SlidingWindowExperiment(Node):
         self.traj_size_pub.publish(Float32(data=10.0))
         self._publish_target_marker(self.start_position)
         self.touched_idx = 0
+        self.on_dot = False
         if self.incision:
             self._publish_cut([])
 
@@ -1385,6 +1417,8 @@ class SlidingWindowExperiment(Node):
             'visible_end': visible_end,
             'search_start': search_start,
             'search_end': search_end,
+            # psm2_* keys hold the active arm's tool (PSM1 with --arm left; see
+            # session_start 'psm'), named so for the existing readers
             'psm2_position': self.psm_pos.tolist() if self.psm_pos is not None else None,
             'psm2_position_smoothed': self.psm_pos_smoothed.tolist() if self.psm_pos_smoothed is not None else None,
             'psm2_position_world': self.psm_pos_world.tolist() if self.psm_pos_world is not None else None,
@@ -1403,6 +1437,7 @@ class SlidingWindowExperiment(Node):
             'curvature': float(self.trajectory_curvatures[self.closest_idx]),
             'detect_dist': float(self.detect_dist) if self.detect_dist < float('inf') else None,
             'on_track': bool(self.detect_dist <= self.detection_radius),
+            'on_dot': bool(self.on_dot),
         })
 
     def _log_config(self):
@@ -1464,8 +1499,8 @@ def main():
                         help='Condition name saved in the bag metadata, e.g. practice, fixed, step, quadratic')
     parser.add_argument('--seed', type=int, default=None,
                         help='Random seed: the same seed and settings give the same path')
-    parser.add_argument('--mtm', choices=['MTMR', 'MTML'], default='MTMR',
-                        help='Leader arm whose hand position/velocity is recorded (default: MTMR, drives PSM2)')
+    parser.add_argument('--arm', choices=list(ARMS), default='right',
+                        help='Hand the participant uses: right = MTMR/PSM2 (default), left = MTML/PSM1')
     parser.add_argument('--no-incision', action='store_true',
                         help="Don't color the traced part of the path as an opened incision")
     parser.add_argument('--layout', choices=['chain', 'surgical', 'walk', 'loop', 'random'], default='chain',
@@ -1580,7 +1615,7 @@ def main():
             layout=args.layout,
             pattern=None if args.pattern == 'random' else args.pattern,
             incision=not args.no_incision,
-            mtm=args.mtm,
+            arm=args.arm,
             trial_label=args.trial_label,
             seed=args.seed,
         )
